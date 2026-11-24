@@ -64,6 +64,10 @@ logger = logging.getLogger(__name__)
 DEBUG_NAN = os.environ.get('DEBUG_NAN', '0') == '1'
 
 
+# geometry re-lookup between looped decoder passes (src/models/relookup.py); a no-op for other decoders
+from src.models.relookup import make_relookup, attach as _relookup_attach
+
+
 def distance_2_plane(points, plane_point, plane_axis, body_dist_vec):
     """
     Check if points are closer to a plane than to another body, and update distance vectors.
@@ -805,6 +809,18 @@ class CUT3RDynamicsModel(nn.Module):
                 self._center_t0_logged_train = True
                 logger.info(f"[Center-T0 TRAIN] Scene centering applied to obj_pos and ref_pose for batch of {B} samples")
 
+        # data.augmentation.rigid_offset: offset the input frames, keep the loss on the clean ones
+        # (src/models/relookup.py). batch['obj_positions'] stays clean: the loss reads it.
+        _noise = None
+        _ro_cfg = self.config['data'].get('augmentation', {}).get('rigid_offset', {}) or {}
+        if self.training and _ro_cfg.get('enable', False):
+            if teacher_forcing_ratio < 1.0:
+                raise ValueError('data.augmentation.rigid_offset assumes teacher forcing (inputs from obj_positions)')
+            from src.models.relookup import rigid_input_noise
+            obj_pos, _noise = rigid_input_noise(
+                obj_pos, vtx_mask, obj_mask, float(_ro_cfg.get('translation_std', 0.0)),
+                float(_ro_cfg.get('rotation_std', 0.0)), float(_ro_cfg.get('prob', 1.0)))
+
         # Require anchors for query and supervision (no fallback)
         if 'anchor_idx' not in batch:
             raise KeyError("Batch is missing 'anchor_idx' required for anchor-based querying")
@@ -1170,23 +1186,6 @@ class CUT3RDynamicsModel(nn.Module):
             obj_features = obj_features * pad_mask_float  # (B, Nobj, D)
             obj_anchor_flat = obj_anchor_flat * obj_mask.unsqueeze(-1).to(dtype=obj_anchor_flat.dtype)
 
-            # Decoder interaction with per-object features
-            # Per-layer FiLM: pass time_features for step-size conditioning in each layer
-            _decoder_time_feat = time_feat_film if (self._film_conditioning and self._if_time_step) else None
-            all_state_layers, all_obj_layers = self.decoder(
-                state_tokens,
-                obj_features,
-                state_pos,
-                obj_anchor_flat,
-                mask=obj_attn_mask,  # SDPA additive mask for padding objects
-                se3_bias=_se3_bias,
-                time_features=_decoder_time_feat  # Per-layer FiLM
-            )
-
-            # Update state for next step (skip when no_global_state)
-            if not self._no_global_state:
-                state_tokens = all_state_layers[-1]
-
             # Build anchor query for Predictor (sample at anchor points Nq)
             # Query dimension depends on flags:
             #   Base: 9D (dist_vec + vel + rel_pos)
@@ -1229,6 +1228,27 @@ class CUT3RDynamicsModel(nn.Module):
                 self._refpose_logged_fwd = True
                 print(f"[RefPose] object-centred (x/y only, z absolute) reference pose ACTIVE (forward): |shift| max={((ref_pose - _ref_src).abs().max()).item():.3f} m", flush=True)
             ref_pose_at_anchors = torch.gather(_ref_src, dim=2, index=idx_exp_3)  # (B,Nobj,Nq,3)
+
+            # Decoder interaction with per-object features. Moved below the predictor's inputs (none of which read
+            # the decoder): a re-lookup decoder runs the predictor between its passes (src/models/relookup.py).
+            # Per-layer FiLM: pass time_features for step-size conditioning in each layer
+            _decoder_time_feat = time_feat_film if (self._film_conditioning and self._if_time_step) else None
+            with _relookup_attach(self.decoder, make_relookup(
+                    self, anchor_query, ref_pose_at_anchors, anchor_pos_at_curr, obj_anchor_flat, obj_mask,
+                    curr_pos_bt, prev_pos_bt, anchor_idx, vtx_mask_t, skip_step_size_batch)):
+                all_state_layers, all_obj_layers = self.decoder(
+                    state_tokens,
+                    obj_features,
+                    state_pos,
+                    obj_anchor_flat,
+                    mask=obj_attn_mask,  # SDPA additive mask for padding objects
+                    se3_bias=_se3_bias,
+                    time_features=_decoder_time_feat  # Per-layer FiLM
+                )
+
+            # Update state for next step (skip when no_global_state)
+            if not self._no_global_state:
+                state_tokens = all_state_layers[-1]
 
             # Check for NaN/Inf before predictor
             if DEBUG_NAN and (torch.isnan(anchor_query).any() or torch.isinf(anchor_query).any()):
@@ -1308,8 +1328,8 @@ class CUT3RDynamicsModel(nn.Module):
             if _K > 1:
                 from src.models.looped_decoder import repeat_for_passes
                 _acc_s = _acc_s.view(_K, Tw, B, *_acc_s.shape[1:]).transpose(0, 1).reshape(-1, *_acc_s.shape[1:])
-                obj_pos, vtx_mask, obj_mask, anchor_idx, skip_step_size_batch = repeat_for_passes(
-                    _K, obj_pos, vtx_mask, obj_mask, anchor_idx, skip_step_size_batch)
+                obj_pos, vtx_mask, obj_mask, anchor_idx, skip_step_size_batch, _noise = repeat_for_passes(
+                    _K, obj_pos, vtx_mask, obj_mask, anchor_idx, skip_step_size_batch, _noise)
                 B = _K * B
                 _kabsch_valid_idx_fwd = obj_mask.reshape(-1).nonzero(as_tuple=True)[0]
             _tb_accel = _acc_s.view(Tw, B, *_acc_s.shape[1:])
@@ -1531,6 +1551,12 @@ class CUT3RDynamicsModel(nn.Module):
                 # Recompute accelerations from blended positions (for acceleration_after_icp loss)
                 accel_icp_denorm = (blended_next - 2 * curr_pos_bt + prev_pos_bt) / dt_squared
                 accel_icp_norm = accel_icp_denorm
+                # rigid_offset: the loss builds acceleration targets from the clean frames; measure the predicted
+                # accelerations from those frames too, so they agree with the position loss
+                if _noise is not None:
+                    _ncorr = (2 * _noise[:, t] - _noise[:, t - 1]) / dt_squared
+                    accel_icp_norm = accel_icp_norm + _ncorr
+                    accel_no_icp_norm_anchor = accel_no_icp_norm_anchor + torch.gather(_ncorr, 2, anchor_idx_exp)
 
             # ========== INTERSECTION HANDLING ==========
             # Resolve object-ground and object-object penetrations (STE-differentiable)
@@ -2057,23 +2083,6 @@ class CUT3RDynamicsModel(nn.Module):
                 obj_features = obj_features * pad_mask_float
                 obj_anchor_flat = obj_anchor_flat * valid_obj_mask.unsqueeze(-1).to(dtype=obj_anchor_flat.dtype)
 
-                # Per-layer FiLM: pass time_features for step-size conditioning in each layer
-                _decoder_time_feat = time_feat_film if (self._film_conditioning and self._if_time_step) else None
-                all_state_layers, all_obj_layers = self.decoder(
-                    state_tokens,
-                    obj_features,
-                    state_pos,
-                    obj_anchor_flat,
-                    mask=obj_attn_mask,
-                    se3_bias=_se3_bias,
-                    time_features=_decoder_time_feat  # Per-layer FiLM
-                )
-                # No need to remove any tokens - all_obj_layers directly contains object features
-
-                # Update state (skip when no_global_state)
-                if not self._no_global_state:
-                    state_tokens = all_state_layers[-1]
-
                 # Build anchor query for Predictor (sample at anchor points Nq)
                 # Query dimension depends on flags:
                 #   Base: 9D (dist_vec + vel + rel_pos)
@@ -2116,6 +2125,27 @@ class CUT3RDynamicsModel(nn.Module):
                     self._refpose_logged_roll = True
                     print(f"[RefPose] object-centred (x/y only, z absolute) reference pose ACTIVE (rollout): |shift| max={((ref_pose - _ref_src).abs().max()).item():.3f} m", flush=True)
                 ref_pose_at_anchors = torch.gather(_ref_src, dim=2, index=idx_exp_3)  # (B,Nobj,Nq,3)
+
+                # Decoder, below the predictor's inputs as in forward (src/models/relookup.py)
+                # Per-layer FiLM: pass time_features for step-size conditioning in each layer
+                _decoder_time_feat = time_feat_film if (self._film_conditioning and self._if_time_step) else None
+                with _relookup_attach(self.decoder, make_relookup(
+                        self, anchor_query, ref_pose_at_anchors, anchor_pos_at_curr, obj_anchor_flat, valid_obj_mask,
+                        curr_pos_bt, prev_pos_bt, anchor_idx, valid_vtx_mask_t, skip_step_size_batch)):
+                    all_state_layers, all_obj_layers = self.decoder(
+                        state_tokens,
+                        obj_features,
+                        state_pos,
+                        obj_anchor_flat,
+                        mask=obj_attn_mask,
+                        se3_bias=_se3_bias,
+                        time_features=_decoder_time_feat  # Per-layer FiLM
+                    )
+                # No need to remove any tokens - all_obj_layers directly contains object features
+
+                # Update state (skip when no_global_state)
+                if not self._no_global_state:
+                    state_tokens = all_state_layers[-1]
 
                 # Predict accelerations at anchors using grouped format (B, Nobj, Nq, *)
                 accel_norm_anchor = self.predictor(

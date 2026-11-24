@@ -37,6 +37,8 @@ Config (model.decoder.loop):
     readout: slots                 # or 'last'
     loss_window: 1                 # 'last' only: supervised passes per training batch, min(window, T)
     normalize: false               # 'last' only: normalise the state before re-injecting the tokens
+    relookup: false                # 'last' only: add the geometry of the previous pass's answer (src/models/relookup.py)
+    relookup_hidden: 128           # width of the re-lookup PointNet
 """
 import copy
 from contextlib import nullcontext
@@ -72,10 +74,12 @@ class _SharedQuery:
 class _InjectedPasses:
     """Stands in for the decoder's ModuleList in the 'last' readout: pass k feeds the layer its input plus the first
     pass's input (the original tokens, registers included), and passes before `first_grad` run without gradient.
-    `norm`, if given, is applied to the previous output before the tokens are added."""
+    `norm`, if given, is applied to the previous output before the tokens are added. With a re-lookup decoder,
+    the object tokens (not the registers) also get the embedded geometry of the previous pass's answer."""
 
-    def __init__(self, layer, n, first_grad, norm=None):
+    def __init__(self, layer, n, first_grad, norm=None, decoder=None):
         self.layer, self.n, self.first_grad, self.norm = layer, n, first_grad, norm
+        self.decoder = decoder
 
     def __iter__(self):
         injected = []
@@ -86,7 +90,10 @@ class _InjectedPasses:
                     if k == 1:
                         injected.append(obj)
                     else:
+                        prev = obj
                         obj = (self.norm(obj) if self.norm is not None else obj) + injected[0]
+                        if self.decoder is not None:
+                            obj = self.decoder.add_relookup(prev, obj)
                     return self.layer(state, obj, *args, **kwargs)
             return call
         return (run(k) for k in range(1, self.n + 1))
@@ -105,6 +112,7 @@ class LoopedDecoder(BidirectionalDecoder):
         self.readout = loop.get('readout', 'slots')
         self.loss_window = int(loop.get('loss_window', 1))
         self.normalize = bool(loop.get('normalize', False))
+        self.relookup = bool(loop.get('relookup', False))
         if not 1 <= self.train_min <= self.train_max or self.eval_iterations < 1:
             raise ValueError(f'decoder.loop needs 1 <= train_min <= train_max and eval_iterations >= 1, got '
                              f'{self.train_min}, {self.train_max}, {self.eval_iterations}')
@@ -116,6 +124,8 @@ class LoopedDecoder(BidirectionalDecoder):
             raise ValueError("decoder.loop.readout 'last' injects the input itself; turn block_attn_res off")
         if self.normalize and self.readout != 'last':
             raise ValueError("decoder.loop.normalize applies to readout 'last' only")
+        if self.relookup and self.readout != 'last':
+            raise ValueError("decoder.loop.relookup applies to readout 'last' only")
         self.nominal_layers = self.num_layers
         self.nominal_indices = set(self.layer_indices_to_save)
         if self.nominal_indices != {0, 1, 2, self.nominal_layers}:
@@ -128,6 +138,11 @@ class LoopedDecoder(BidirectionalDecoder):
         self.shared_layer = shared
         # a fresh copy of the output norm: same type (RMS or layer norm) and width, its own weights
         self.loop_norm = copy.deepcopy(self.obs_norm) if self.normalize else None
+        # the model sets relookup_fn around each decoder call (src/models/relookup.py: attach)
+        self.relookup_fn = None
+        if self.relookup:
+            from src.models.relookup import RelookupEmbedding
+            self.relookup_net = RelookupEmbedding(self.state_dim, int(loop.get('relookup_hidden', 128)))
         if self.block_attn_res:
             query = self.attn_res_queries[0]
             del self.attn_res_queries
@@ -137,7 +152,18 @@ class LoopedDecoder(BidirectionalDecoder):
         print(f'[Decoder] Looped: 1 shared layer, T ~ uniform{{{self.train_min}..{self.train_max}}} in training, '
               f'T = {self.eval_iterations} in evaluation, readout {self.readout!r}'
               + (f', loss on the last {self.loss_window} passes' if self.readout == 'last' else '')
-              + (', state normalised between passes' if self.normalize else ''), flush=True)
+              + (', state normalised between passes' if self.normalize else '')
+              + (', geometry re-lookup between passes' if self.relookup else ''), flush=True)
+
+    def add_relookup(self, prev, obj):
+        """obj (the next pass's input, registers first) plus the embedded geometry of `prev`'s answer."""
+        if self.relookup_fn is None:
+            raise RuntimeError('decoder.loop.relookup is on but the model gave the decoder no re-lookup callback')
+        r = self.num_register_tokens
+        # the predictor reads normalised readouts (upstream's obs_norm on the saved output)
+        feats, vtx_mask = self.relookup_fn(self.obs_norm(prev[:, r:]))
+        extra = self.relookup_net(feats, vtx_mask).to(obj.dtype)
+        return torch.cat([obj[:, :r], obj[:, r:] + extra], dim=1)
 
     def iterations(self):
         if self.training:
@@ -155,7 +181,8 @@ class LoopedDecoder(BidirectionalDecoder):
             # slot 2 falls back to pass 1 when there is no pass between it and the last
             slots = [0, 1, max(1, min(2, T - 1)), T]
         else:
-            self.layers = _InjectedPasses(self.shared_layer, T, T - K + 1 if K > 1 else 1, self.loop_norm)
+            self.layers = _InjectedPasses(self.shared_layer, T, T - K + 1 if K > 1 else 1, self.loop_norm,
+                                          self if self.relookup else None)
             slots = list(range(T - K + 1, T + 1))
         if self.block_attn_res:
             self.attn_res_queries = _SharedQuery(self.shared_attn_res_query)
