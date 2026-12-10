@@ -136,6 +136,10 @@ class GPUAugmentation:
         obj_pos_flat = obj_pos.reshape(-1, 3)
         obj_pos_rotated = torch.matmul(obj_pos_flat, R.T)
         batch['obj_positions'] = obj_pos_rotated.view(obj_pos.shape)
+        # the substep targets (data.random_step_size.substep_targets) are frames of the same clip
+        if 'substep_positions' in batch:
+            sub = batch['substep_positions']
+            batch['substep_positions'] = (sub.reshape(-1, 3) @ R.T).view(sub.shape)
 
         # Rotate ref_obj_positions: (B, Nobj, Nv, 3)
         ref_pos = batch['ref_obj_positions']

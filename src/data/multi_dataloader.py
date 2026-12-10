@@ -455,6 +455,9 @@ class MultiObjectDynamics(Dataset):
         self.random_step_sizes = random_step_size_config.get('step_sizes', [1, 2, 5, 10])
         self.random_start_frame = random_step_size_config.get('random_start_frame', True)
         self.sampling_weights = random_step_size_config.get('sampling_weights', None)
+        # substep_targets K: training clips also carry the frames at k/K of every step (k = 1..K-1), the targets of
+        # a looped decoder's supervised passes (model.decoder.loop.substeps, src/models/looped_decoder.py)
+        self.substep_targets = int(random_step_size_config.get('substep_targets', 1)) if split == 'train' else 1
 
         if self.random_step_size_enable:
             if not isinstance(self.random_step_sizes, list) or len(self.random_step_sizes) == 0:
@@ -660,6 +663,13 @@ class MultiObjectDynamics(Dataset):
             frame_ids = np.array([self._frame_id_cache[(ds_name, fp.name)] for fp in frame_paths], dtype=np.int32)
 
             selected_step_size = step_size
+            # frames at k/K of each step, when the step divides: substep_paths[k-1][i] is the frame at k/K of the
+            # step into clip frame i (i = 0 has no step into it and repeats frame 0)
+            K = self.substep_targets
+            substep_paths = None
+            if K > 1 and step_size % K == 0:
+                substep_paths = [[frame_paths[0]] + [all_frames[f + k * step_size // K] for f in frame_indices[:-1]]
+                                 for k in range(1, K)]
         else:
             # Fixed step size: use pre-built sequences with skip_step_size.
             ds_name = info['dataset']
@@ -679,6 +689,10 @@ class MultiObjectDynamics(Dataset):
                     raise ValueError(f"{fp}: per-object vertex counts {[V.shape[0] for V in fo]} differ from frame_00000 "
                                      f"{_ref_nv}")
         num_objs = max(len(f) for f in frames_objs)
+        substep_objs = None
+        if self.substep_targets > 1 and self.random_step_size_enable and substep_paths is not None:
+            substep_objs = [[self._load_frame_objects(fp, pc_resolution=pc_resolution) for fp in row]
+                            for row in substep_paths]
 
         if self.max_vertices_per_object is not None:
             max_nv = int(self.max_vertices_per_object)
@@ -698,6 +712,18 @@ class MultiObjectDynamics(Dataset):
                 obj_positions[t, i, :nv, :] = V[:nv]
                 valid_obj_mask[i] = True
                 valid_vtx_mask[t, i, :nv] = True
+
+        # with no substep frames (the step does not divide), every pass targets the full step: the clip itself
+        if self.substep_targets > 1:
+            substep_positions = np.repeat(obj_positions[None], self.substep_targets - 1, axis=0)
+            if substep_objs is not None:
+                for k, row in enumerate(substep_objs):
+                    for t, fo in enumerate(row):
+                        if [V.shape[0] for V in fo] != [V.shape[0] for V in frames_objs[t]]:
+                            raise ValueError(f"{substep_paths[k][t]}: per-object vertex counts differ from the clip's")
+                        for i, V in enumerate(fo):
+                            nv = min(V.shape[0], max_nv)
+                            substep_positions[k, t, i, :nv, :] = V[:nv]
 
         # Reference pose is always the first frame of the dataset (global frame_00000),
         # cached per dataset. Point cloud mode includes the resolution in the cache key.
@@ -804,6 +830,8 @@ class MultiObjectDynamics(Dataset):
 
                 # Permute all object-indexed data.
                 obj_positions = obj_positions[:, perm]  # (T, Nobj, Nv, 3)
+                if self.substep_targets > 1:
+                    substep_positions = substep_positions[:, :, perm]
                 ref_obj_positions = ref_obj_positions[perm]  # (Nobj, Nv, 3)
                 ref_objs = [ref_objs[i] for i in perm]  # Permute ref_objs list
                 # Permute frames_objs (list of lists)
@@ -842,6 +870,9 @@ class MultiObjectDynamics(Dataset):
             'skip_step_size': torch.tensor(selected_step_size, dtype=torch.float32),  # Time step size for temporal encoding (randomly sampled when multi-timescale enabled)
             'is_point_cloud': pc_resolution is not None,  # Whether this sample uses point cloud data
         }
+        if self.substep_targets > 1:
+            sample['substep_positions'] = torch.from_numpy(np.ascontiguousarray(substep_positions))  # (K-1, T, Nobj, Nv, 3)
+            sample['substep_active'] = torch.tensor(substep_objs is not None)
 
         if pc_resolution is not None:
             sample['point_cloud_resolution'] = pc_resolution
@@ -1027,6 +1058,13 @@ def make_collate_fn(max_objects_per_frame: Optional[int] = None, max_vertices_pe
                 collated['anchor_mask'] = anchor_mask
             if has_rank:
                 collated['vtx_rank'] = vtx_rank
+            if 'substep_positions' in batch[0]:
+                K1 = batch[0]['substep_positions'].shape[0]
+                sub = torch.full((B, K1, T, max_nobj, max_nv, 3), PADDING_VALUE, dtype=torch.float32, device=device)
+                for b, s in enumerate(batch):
+                    _, _, nobj, nv, _ = s['substep_positions'].shape
+                    sub[b, :, :, :nobj, :nv, :] = s['substep_positions']
+                collated['substep_positions'] = sub
 
             # Handle phys_params (Nobj, 3) - pad to max_nobj with PADDING_VALUE
             if 'phys_params' in batch[0]:

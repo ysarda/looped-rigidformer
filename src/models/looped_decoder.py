@@ -39,6 +39,11 @@ Config (model.decoder.loop):
     normalize: false               # 'last' only: normalise the state before re-injecting the tokens
     relookup: false                # 'last' only: add the geometry of the previous pass's answer (src/models/relookup.py)
     relookup_hidden: 128           # width of the re-lookup PointNet
+
+Substeps (data.random_step_size.substep_targets: K, with loss_window K and train_min_iterations >= K): the K
+supervised passes stop sharing one target. Pass k integrates its acceleration k/K of the way through the step and is
+supervised on the ground-truth frame there, so the passes advance time inside the step rather than refine one answer.
+Clips whose step K does not divide keep the full step for every pass. Evaluation reads the last pass: the full step.
 """
 import copy
 from contextlib import nullcontext
@@ -248,4 +253,9 @@ def repeat_batch_for_passes(batch, predictions):
         return batch
     # only what the loss reads: a shape test alone could match an unbatched tensor whose first size equals B
     keys = ('obj_positions', 'valid_obj_mask', 'valid_vtx_mask', 'anchor_idx', 'skip_step_size', 'time_step_id')
-    return {k: (repeat_for_passes(K, v)[0] if k in keys and torch.is_tensor(v) else v) for k, v in batch.items()}
+    out = {k: (repeat_for_passes(K, v)[0] if k in keys and torch.is_tensor(v) else v) for k, v in batch.items()}
+    if 'substep_positions' in batch:
+        # pass k of K targets the frames k/K of the way through each step; the last pass, the full step
+        sub = batch['substep_positions']                                      # (B, K-1, T, Nobj, Nv, 3)
+        out['target_positions'] = torch.cat([sub[:, k] for k in range(K - 1)] + [batch['obj_positions']], dim=0)
+    return out

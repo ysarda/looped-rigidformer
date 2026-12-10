@@ -540,6 +540,14 @@ class CUT3RDynamicsModel(nn.Module):
             no_global_state=config['model'].get('no_global_state', False)  # Removes unused state input channels
         )
         # a looped decoder supervising several passes returns them stacked along the batch (src/models/looped_decoder.py)
+        # substep targets: pass k of the K supervised passes goes k/K of the way through the step, so every training
+        # batch must run exactly the K supervised passes after any unsupervised ones
+        _substeps = int(config['data'].get('random_step_size', {}).get('substep_targets', 1))
+        if _substeps > 1 and not (_loop_cfg.get('enable', False) and _loop_cfg.get('readout') == 'last'
+                                  and int(_loop_cfg.get('loss_window', 1)) == _substeps
+                                  and int(_loop_cfg.get('train_min_iterations', 2)) >= _substeps):
+            raise ValueError('data.random_step_size.substep_targets K needs a looped decoder with readout last, '
+                             'loss_window K and train_min_iterations >= K')
         if _loop_cfg.get('enable', False) and int(_loop_cfg.get('loss_window', 1)) > 1:
             from src.models.looped_decoder import pass_stacking_hook
             self.predictor.register_forward_pre_hook(pass_stacking_hook, with_kwargs=True)
@@ -1294,6 +1302,8 @@ class CUT3RDynamicsModel(nn.Module):
         # (Verlet, Kabsch, ground handling) below is unchanged. Equal to the step-by-step path up to
         # floating-point rounding and the dropout random stream.
         _tb_accel = None
+        # data.random_step_size.substep_targets: the fraction of the step each supervised pass integrates to
+        _frac = None
         # scheduled sampling's teacher-forced epochs keep the batched pass; epochs that feed back predictions take
         # the step-by-step loop below, which the batched pass equals up to rounding
         if self.training and self._time_batched_forward and T > 2 and teacher_forcing_ratio >= 1.0:
@@ -1330,6 +1340,14 @@ class CUT3RDynamicsModel(nn.Module):
                 _acc_s = _acc_s.view(_K, Tw, B, *_acc_s.shape[1:]).transpose(0, 1).reshape(-1, *_acc_s.shape[1:])
                 obj_pos, vtx_mask, obj_mask, anchor_idx, skip_step_size_batch, _noise = repeat_for_passes(
                     _K, obj_pos, vtx_mask, obj_mask, anchor_idx, skip_step_size_batch, _noise)
+                if 'substep_positions' in batch:
+                    # pass k of K (pass-major copies) goes k/K of the way, where the clip has that frame
+                    if batch['substep_positions'].shape[1] != _K - 1:
+                        raise ValueError(f"{_K} supervised passes but {batch['substep_positions'].shape[1] + 1} substep targets")
+                    if _noise is not None:
+                        raise ValueError('substep targets and data.augmentation.rigid_offset do not combine')
+                    _act = batch['substep_active'].to(device)
+                    _frac = torch.cat([torch.where(_act, (k + 1) / _K, 1.0) for k in range(_K)]).float()
                 B = _K * B
                 _kabsch_valid_idx_fwd = obj_mask.reshape(-1).nonzero(as_tuple=True)[0]
             _tb_accel = _acc_s.view(Tw, B, *_acc_s.shape[1:])
@@ -1392,6 +1410,9 @@ class CUT3RDynamicsModel(nn.Module):
                 # Build base next positions for all vertices as zero-accel extrapolation
                 # No detach: allow gradients to flow through position history for long-horizon training
                 next_pos_bt = 2 * curr_pos_bt - prev_pos_bt  # (B,Nobj,Nv,3)
+                if _frac is not None:
+                    _f = _frac.view(B, 1, 1, 1)
+                    next_pos_bt = curr_pos_bt + _f * (curr_pos_bt - prev_pos_bt)
 
                 # Vectorized scatter using scatter_reduce (faster than per-object loop)
                 # Step 1: Gather all anchor positions at once
@@ -1401,6 +1422,13 @@ class CUT3RDynamicsModel(nn.Module):
 
                 # Step 2: Compute next positions at anchors using Verlet (with scaled acceleration)
                 next_anchors = accel_scaled_denorm * dt_squared + 2 * curr_anchors - prev_anchors  # (B,Nobj,Nq,3)
+                if _frac is not None:
+                    # constant acceleration a over the step (Verlet's assumption), a fraction f of the way in:
+                    # x = x_t + f (x_t - x_t-1) + f (1 + f) / 2 a, which is Verlet at f = 1
+                    next_anchors = (curr_anchors + _f * (curr_anchors - prev_anchors)
+                                    + 0.5 * _f * (1 + _f) * accel_scaled_denorm * dt_squared)
+                    # the loss compares x_next - 2 x_t + x_t-1 with the target frame's; this is the prediction's
+                    accel_no_icp_norm_anchor = (next_anchors - 2 * curr_anchors + prev_anchors) / dt_squared
 
                 # Step 3: Compute updates (delta from base prediction)
                 base_anchors = torch.gather(next_pos_bt, dim=2, index=anchor_idx_exp)  # (B,Nobj,Nq,3)
@@ -3068,7 +3096,10 @@ class Trainer:
                     _anchor_count = _anchor_count / dist.get_world_size()
 
                 # 1) Position loss BEFORE Kabsch (anchor-only)
-                gt_pos = batch['obj_positions'][:, 2:T0]  # (B,T-2,Nobj,Nv,3)
+                # target_positions: each supervised pass's own target frames (substep training,
+                # src/models/looped_decoder.py repeat_batch_for_passes); the inputs stay obj_positions
+                _target_seq = batch.get('target_positions', batch['obj_positions'])
+                gt_pos = _target_seq[:, 2:T0]  # (B,T-2,Nobj,Nv,3)
                 gt_pos_norm = gt_pos
 
                 # Gather at anchors
@@ -3116,7 +3147,7 @@ class Trainer:
                 # 2) Acceleration losses in normalized space
                 gt_prev = batch['obj_positions'][:, 0:T0-2]
                 gt_curr = batch['obj_positions'][:, 1:T0-1]
-                gt_next = batch['obj_positions'][:, 2:T0]
+                gt_next = _target_seq[:, 2:T0]
                 gt_accel_den = gt_next - 2 * gt_curr + gt_prev  # (B,T-2,Nobj,Nv,3)
                 gt_accel_norm = gt_accel_den
 
