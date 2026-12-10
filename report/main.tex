@@ -1,0 +1,546 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{placeins}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\title{Looped Transformers for Learned Rigid-Body Simulation:\\Masters Project}
+\author{Yash Sarda \qquad Advisor: Prof.\ Bo Zhu}
+\date{Fall 2026}
+
+\begin{document}
+\maketitle
+
+\section{Question}
+
+Classical solvers are iterative, and the number of iterations a solver takes on a step is a measure of how hard that
+step was. The hypothesis of this project is that the loop count of a looped transformer can play the
+same role in a learned simulator: a single weight-tied block applied repeatedly should buy parameter efficiency, the
+ability to spend more computation on harder steps, and a readout of which steps were hard. Rigid bodies in contact are
+a reasonable place to test this, since a step where an object drifts through free space and a step where several
+objects resolve a collision at once differ a great deal in difficulty, and a fixed stack of layers treats them the
+same. This report covers every experiment run on that question, using RigidFormer~\cite{rigidformer} as the base
+simulator. It includes the negative results, which outnumber the positive ones, because they say a fair
+amount about where the error in a learned rigid-body simulator actually comes from.
+
+\section{Setup}
+\label{sec:setup}
+
+\subsection{Simulator}
+
+RigidFormer encodes each object's surface points, attends over anchor tokens from every object
+in the scene, and predicts a per-anchor acceleration. The next positions follow from Verlet integration, and each
+object's update is projected back onto a rigid motion by a weighted Kabsch alignment. The code is a vendored copy of the
+authors' release, and every change to it is kept small and separate so that the diff against upstream stays readable.
+Figure~\ref{fig:pipeline} shows one step. Every variant in this report changes only the decoder.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/pipeline.pdf}
+\caption{One simulation step. A rollout feeds each predicted frame back in as input.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Data and metric}
+
+All runs use MOVi-A~\cite{kubric}: 1{,}200 scenes of 3 to 10 objects falling and
+colliding, 480 frames each. Rollouts start from 4 ground-truth frames and run open loop. The published evaluation
+reports error at frames 50, 75 and 100, but no MOVi-A test scene has an object touch the ground before frame 75, and
+only one does before frame 100, so those horizons measure free flight alone. Contact, sliding and settling all happen
+later. Every model is therefore scored by the mean position RMSE at frames 200, 300 and 400, which is also what upstream
+uses to select checkpoints, with frame 100 reported separately as the free-flight number. Evaluation step size is
+1 unless stated otherwise.
+
+\subsection{Compute and the control}
+
+All training ran on a single 12~GB GPU, where the released configuration fits only at batch 8 and an 18-epoch run takes almost a
+week. The comparisons therefore use a 1/8-size control (Table~\ref{tab:setup}), and every variant gets the same
+18-epoch budget, trained from scratch from a single config. The released model is reported only as a reference point.
+Claude~\cite{claude} assisted with the code and the writing.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+Model & Params & Decoder width / heads & Encoder width & Batch & Epochs & GPUs \\
+\midrule
+Small models & 11.6--17.9M & 256 / 2 & 384 & 16 & 18 & 1 \\
+Full-size v2 & 94.1M & 768 / 6 & 1024 & 8 & 18 & 1 \\
+Released & 148.4M & 768 / 6 & 1024 & 4 $\times$ 32 & 160 & 4 \\
+\bottomrule
+\end{tabular}
+\caption{Training setup. All runs here used one RTX~3060 (12~GB), where the released configuration takes about 8.6 hours
+per epoch at batch 8. Substeps used batch 12 to fit in memory.}
+\label{tab:setup}
+\end{table}
+
+\subsection{Test and validation sets}
+
+Training-time evaluation and upstream's best-checkpoint selection both use the
+120 test scenes, which biases the selected checkpoint toward that set. Head-to-head comparisons of finished models
+are run on the 120 validation scenes instead, with a paired bootstrap over scenes
+for confidence intervals.
+
+
+\section{Looped decoders}
+
+Figure~\ref{fig:decoders} shows the decoder of every variant tried, next to the control's, and
+Table~\ref{tab:variants} lists how each is trained and read out. Each subsection below covers one variant and what it
+did on its own while Section~\ref{sec:compare} puts them side by side.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\linewidth,height=0.74\textheight,keepaspectratio]{figures/decoders.pdf}
+\caption{Decoders of the models in this report. Blue layers have their own weights; green layers are one shared
+layer applied repeatedly. Loop counts and supervision are in Table~\ref{tab:variants}.}
+\label{fig:decoders}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lccc>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{4.0cm}}
+\toprule
+Variant & Params & Train $T$ & Eval $T$ & Predictor reads & Between passes \\
+\midrule
+Control & 17.9M & -- & -- & input, layers 1, 2, 4 & -- \\
+v1 & 11.6M & $U\{2..6\}$ & 4 & input, passes 1, 2, $T$ & -- \\
+v2 & 11.6M & $U\{1..20\}$ & 20 & pass $T$ & input injection, normalized \\
+Single pass & 11.6M & 1 & 1 & pass 1 & -- \\
+Re-lookup & 11.7M & $U\{1..8\}$ & 4 & pass $T$ & as v2, plus provisional geometry \\
+Substeps & 11.6M & 5 & 5 & pass 5 & as v2; pass $k$ supervised on $k/5$ of the step \\
+\bottomrule
+\end{tabular}
+\caption{Looped variants. $T$ is drawn per training batch. Eval $T$ is the training-time test evaluation; paired
+validation comparisons use $T=4$ for every looped model. Re-lookup embeds the provisional state with a zero-initialized
+PointNet (hidden width 128) and detaches it; its noisy version adds rigid offsets of 0.5~mm and 0.003~rad to the input
+frames of half the clips. Substep clips whose step size is not a multiple of 5 supervise every pass on the full step.}
+\label{tab:variants}
+\end{table}
+
+\subsection{v1: Shared layer, original readout}
+
+The first variant replaces the decoder's distinct layers with one shared layer run $T$ times and keeps the control's
+multi-depth readout. It matches the control on the long-horizon score with 35\% fewer parameters and is better at
+frame 100, but its score barely moves with $T$ (Table~\ref{tab:loopT}). In hindsight this is expected: three of the
+four inputs to the predictor do not depend on $T$ at all.
+
+\subsection{v2: Input injection and final-pass readout}
+\label{sec:v2}
+
+The second variant follows Yang et al.~\cite{yang2024looped}: every pass re-injects the input tokens into the previous
+output, and the predictor reads, and is trained on, the final pass only. The first attempt diverged in the second
+epoch, because the decoder layers are pre-norm residual blocks and nothing bounds the loop state, whose RMS grew by
+about 13\% per pass. Normalizing the previous output before adding the injected input fixed it.
+
+The normalized v2 reaches the same validation score as v1. It converges to a fixed point by about $T=4$
+(Table~\ref{tab:loopT}) and stays stable out to $T=40$, twice the trained range, but passes past that point change
+nothing.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Evaluation $T$ & 1 & 2 & 4 \\
+\midrule
+v1 & & 1.261 & 1.237 \\
+v2 & 1.263 & & 1.237 \\
+Full-size v2 & 1.220 & & 1.216 \\
+\bottomrule
+\end{tabular}
+\caption{Validation score (m) by evaluation loop count; blank where not evaluated. Frame-100 error of v2 is 0.170 at
+$T=1$ and 0.1665 for every $T \ge 2$. The control scores 1.243.}
+\label{tab:loopT}
+\end{table}
+
+Splitting one-step error by whether the object is in free flight or in contact gave the opposite of what was expected
+(Table~\ref{tab:onestep}): the looped models are worse in free flight and better in contact. More importantly for the
+hypothesis, the one-step error of v2 does not change with $T$, even on contact steps. If extra passes do nothing on
+the hardest steps, adaptive depth has nothing to exploit, at least in this form.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lccl}
+\toprule
+Model & Free flight & Contact & Effect of more passes \\
+\midrule
+v1 & $+67\%$ & $-6\%$ & \\
+v2 & $+33\%$ & $-11\%$ & none, $T = 2$ to 20 \\
+Full-size v2 & $+47\%$ & $-12.5\%$ & none \\
+Re-lookup & $-14\%$ & $-27\%$ & 0.236~mm at $T=1$ to 0.160~mm at $T=4$ \\
+\bottomrule
+\end{tabular}
+\caption{One-step position error relative to the small control, each step started from ground truth, on validation.
+Object-steps are labelled free flight or contact from the ground-truth acceleration; 76\% are free flight.}
+\label{tab:onestep}
+\end{table}
+
+v2 was also trained at the released model's width, for the same 18 epochs. It is 20\% better
+than the small control at frame 100 but well behind the released model, passes again make no difference, and the
+free-flight regression is larger. There is no plain full-size 18-epoch control, so this run says little about looping
+itself beyond confirming that $T$ does not matter at this size either.
+
+\subsection{Single pass}
+\label{sec:onepass}
+
+v1 and v2 match the control with 35\% fewer parameters, which leaves open whether that is because of the loop or simply
+because a smaller decoder is enough. To separate the two, the single-pass model is v2's exact architecture trained with
+$T$ fixed at 1, so the shared layer runs once on the raw tokens. v2's normalization only applies from the second pass
+on, so at $T=1$ the two models compute exactly the same function and differ only in how they were trained.
+
+On the test set the control, v2 and the single pass finish within 0.02~m of each other, which on its own would suggest
+the loop does nothing. The paired comparison on validation says otherwise (Table~\ref{tab:onepass}): the single-pass
+model is 53\% worse than v2 at frame 100 and 34\% worse than the control, both far outside the intervals.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Model & Trained $T$ & Eval $T$ & Score (m) & Frame 100 (m) \\
+\midrule
+Control (4 distinct layers) & -- & -- & 1.243 & 0.190 \\
+Single pass & 1 & 1 & 1.295 & 0.254 \\
+Looped v2 & 1--20 & 1 & 1.263 & 0.170 \\
+Looped v2 & 1--20 & 4 & 1.237 & 0.167 \\
+\midrule
+\multicolumn{3}{l}{Single pass $-$ v2 ($T=4$)} & $+0.058$ & $+0.087$ \\
+\multicolumn{3}{l}{\quad 95\% CI} & $[-0.011, +0.128]$ & $[+0.074, +0.099]$ \\
+\multicolumn{3}{l}{v2 ($T=1$) $-$ v2 ($T=4$)} & $+0.026$ & $+0.004$ \\
+\multicolumn{3}{l}{\quad 95\% CI} & $[+0.008, +0.045]$ & $[+0.002, +0.006]$ \\
+\bottomrule
+\end{tabular}
+\caption{Same architecture and parameters, trained with and without looping. Validation, 120 scenes, step size 1,
+paired bootstrap intervals.}
+\label{tab:onepass}
+\end{table}
+
+The useful row is v2 evaluated at $T=1$. It runs exactly the same computation as the single-pass model, yet it keeps
+almost all of v2's frame-100 advantage. What looping buys at frame 100 therefore comes from having trained the layer to
+be applied repeatedly, not from applying it repeatedly at inference. Extra passes still help the long-horizon score a
+little, by an amount the paired interval separates from zero. A plausible reading is that training the layer to be
+reused across depths pushes it towards a map close to its own fixed point, which regularizes the single pass, and the
+later passes only refine that.
+
+\subsection{Re-lookup between passes}
+
+The passes in v1 and v2 all see the same geometry, so one explanation for why extra passes do nothing is that they have
+nothing new to look at. The re-lookup variant gives each pass after the first the geometry of the previous pass's
+answer: the predictor's provisional accelerations are integrated and projected to rigid motions, and the contact
+vectors, velocities and accelerations of that provisional state are embedded and added to the object tokens. The
+embedding is zero-initialized, so training starts exactly from v2. One version also perturbs the input frames slightly
+while keeping the loss on clean targets.
+
+This is the only variant where more passes help a single step, and it has the best one-step error of any small model,
+better than the control in free flight as well as in contact (Table~\ref{tab:onestep}). Its rollouts are much worse,
+though: 44 to 53\% above the control on validation, with or without the input noise (Table~\ref{tab:paired}), and every
+extra pass reruns the predictor, the largest module (Table~\ref{tab:cost}). It was dropped as a negative result. Better
+one-step accuracy that makes rollouts worse suggests the model learns to lean on the provisional geometry in a way that
+does not survive its own errors in a rollout.
+
+\subsection{Substep targets}
+
+Every model scores better when rolled out with larger steps (Table~\ref{tab:steps}), since fewer steps means fewer
+errors to compound. That suggests a different use for the loop: run $K$ passes for one large step, and supervise pass
+$k$ on the true state $k/K$ of the way through it. Pass $k$ integrates a fraction $f = k/K$ of the step,
+\begin{equation}
+x_{t+f} = x_t + f\,(x_t - x_{t-1}) + \tfrac{1}{2} f (1+f)\, a\,\Delta t^2,
+\end{equation}
+which reduces to Verlet at $f = 1$ and is exact under constant acceleration. Evaluation reads only the final pass, so
+rollouts are unchanged, and each pass now has its own target instead of all of them chasing the same answer.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lccc}
+\toprule
+Model & step 1 & step 5 & step 10 \\
+\midrule
+Control & 1.31 & 1.19 & 1.14 \\
+Looped v2 & 1.29 & 1.15 & 1.12 \\
+Full-size looped v2 & 1.16 & 1.08 & 1.02 \\
+Released (full size) & 1.05 & 0.95 & 0.90 \\
+\bottomrule
+\end{tabular}
+\caption{Best test score by evaluation step size. The full-size v2 run is described at the end of Section~\ref{sec:v2}.}
+\label{tab:steps}
+\end{table}
+
+It did not work. The substep model tracked v2 and the control through epoch 3, then fell behind the control at every
+epoch from 5 on and stopped improving while the others kept going (Table~\ref{tab:substeps}). Against v2 it was
+noisier, ahead at epoch 9 (1.69 against 1.95) and behind at every other epoch from 5 on, but its best score is still
+about 50\% above the best of v2 and the control. It is worse at step 10, the step size it was designed for, at step 1,
+and at frame 100. The run was stopped after epoch 13 of 18 once the result was
+clear.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lccccccc}
+\toprule
+Epoch & 0 & 3 & 5 & 9 & 11 & 12 & 13 \\
+\midrule
+Substeps & 1.95 & 2.21 & 1.98 & 1.69 & 1.85 & 1.90 & 1.84 \\
+Looped v2 & 2.07 & 1.92 & 1.47 & 1.95 & 1.17 & 1.76 & 1.17 \\
+Control & 2.01 & 1.89 & 1.61 & 1.44 & 1.26 & 1.24 & 1.36 \\
+\bottomrule
+\end{tabular}
+\caption{Test score by epoch at evaluation step 10 (m), $K=5$, batch 12. Best scores at step 10: substeps 1.69 (epoch
+9), v2 1.12, control 1.13.}
+\label{tab:substeps}
+\end{table}
+
+A likely explanation, though untested: one shared layer is asked to output a partial step on passes 1 to $K-1$ and the
+full step on the last pass, while it sees the pass index only through the injected state. The loop in v2 settles to a
+fixed point within about four passes, and asking it to move through five distinct intermediate states works against
+that.
+
+\section{Where the long-horizon error comes from}
+
+Several diagnostics were run on 30 validation scenes to find out what actually goes wrong after frame 100
+(Table~\ref{tab:diag}).
+
+\subsection{Energy}
+
+Capping the kinetic energy an isolated object may gain in one step almost never triggers and leaves the rollout error
+unchanged, and checks that do not need masses, that touching objects cannot all gain energy at once and that colliding
+objects receive opposite impulses, are never violated. So the rollouts show no spurious energy gain. These checks only
+look for gain, though, and the failure described below runs the other way: too much energy is dissipated in contacts.
+
+\subsection{Contact}
+
+The real failure is collisions. In the predicted rollouts, objects in contact sink deep into each other and stay
+together for many times longer than in the ground truth, so they stick instead of bouncing, and the impulses they
+exchange are weaker.
+
+\subsection{Pushing objects apart}
+
+An evaluation-only step that pushes overlapping convex hulls apart after each Kabsch projection removes the overlap
+entirely and restores most of the airborne impacts, but barely changes the score. Fixing the geometry of a collision
+does not fix the velocities that come out of it, and those are what the rollout error depends on. The push-out has
+since been removed.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{llcc}
+\toprule
+Check & Measure & Predicted & Ground truth \\
+\midrule
+Energy cap & object-steps changed & 0.03\% & 0.08\% \\
+& change in rollout RMSE & $<$1\% & \\
+Group energy, opposite impulses & violations & 0 & 0 \\
+\midrule
+Interpenetration in contact & median depth & 11 / 12 / 15~cm & $<$1~cm (max) \\
+& frames deeper than 20~cm & 27--40\% & 0 \\
+Contact episodes & median length & 46--74 frames & 6 frames \\
+\midrule
+Push-out & median depth & 10.9~cm $\to$ 0 & \\
+& airborne impacts & 2 $\to$ 67 & 88 \\
+& frame-200 RMSE & 0.669 $\to$ 0.636~m & \\
+& frame-400 RMSE & 2.013 $\to$ 2.016~m & \\
+\bottomrule
+\end{tabular}
+\caption{Long-horizon diagnostics on 30 validation scenes. The energy cap stops an isolated object (more than 2~cm from
+any other) from gaining more than 10\% kinetic energy in a step; the ground-truth column is how often the real data
+breaks the same rule. Where three values are given they are control / v2 / noisy re-lookup; ranges span those three.}
+\label{tab:diag}
+\end{table}
+
+\section{Cost of looping at inference}
+
+The predictor dominates the full-size cost, so shrinking the decoder by looping saves little at inference, and extra
+passes are cheap unless they rerun the predictor, as re-lookup does (Table~\ref{tab:cost}).
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Model & $T$ & ms per frame \\
+\midrule
+Small v2 & 1 & 28.3 \\
+Small v2 & 4 & 30.8 \\
+Re-lookup & 4 & 108.9 \\
+Full-size v2 & 1 & 94.6 \\
+Released & -- & 106.3 \\
+\bottomrule
+\end{tabular}
+\caption{Rollout cost with CUDA graphs (eager mode is dominated by launch overhead), 100 frames at batch 32. The
+predictor accounts for about 75 of the roughly 100~ms per frame at full size; small models run at 28 to 31~ms.}
+\label{tab:cost}
+\end{table}
+
+\section{Comparing the variants}
+\label{sec:compare}
+
+Table~\ref{tab:summary} lists every run. The small models fall into two groups: the control, v1, v2 and the single pass
+are within 0.04~m of each other on the test score, and re-lookup and substeps are about 0.5~m behind. Test scores are
+taken at the epoch training selected on the test set, so the closer comparisons below use validation.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& & & & \multicolumn{2}{c}{Test, best epoch} & Validation \\
+\cmidrule(lr){5-6} \cmidrule(lr){7-7}
+Model & Params & Train $T$ & Eval $T$ & Score & Frame 100 & Score \\
+\midrule
+Control & 17.9M & -- & -- & 1.308 & 0.203 & 1.243 \\
+Looped v1 & 11.6M & 2--6 & 4 & 1.273 & 0.173 & 1.237 \\
+Looped v2 & 11.6M & 1--20 & 20 & 1.287 & 0.176 & 1.237 \\
+Single pass & 11.6M & 1 & 1 & 1.295 & 0.262 & 1.295 \\
+Re-lookup & 11.7M & 1--8 & 4 & 1.883 & 0.315 & 1.903 \\
+Re-lookup, no noise & 11.7M & 1--8 & 4 & 1.802 & 0.294 & 1.787 \\
+Substeps (13 of 18 epochs) & 11.6M & 5 & 5 & 1.871 & 0.370 & 1.923 \\
+\midrule
+Full-size looped v2 & 94.1M & 1--8 & 4 & 1.157 & 0.156 & 1.216 \\
+Released (160 epochs) & 148.4M & -- & -- & 1.048 & 0.145 & 1.066 \\
+\bottomrule
+\end{tabular}
+\caption{Every run, in metres at evaluation step size 1. Test columns are each run's best epoch by score, which
+training selects on, so they are optimistic. Validation scores use the best checkpoint and $T=4$ for the looped
+models.}
+\label{tab:summary}
+\end{table}
+
+\subsection{Paired comparison}
+\label{sec:paired}
+
+Table~\ref{tab:paired} compares every finished model with the control on the validation set. Neither looped variant is
+distinguishable from the control on the long-horizon score, while both are about 12\% better at frame 100, and that
+difference is significant. Looping does buy a smaller model at equal accuracy. Re-lookup and substeps are clearly
+worse on both measures, and full-size v2 is better at frame 100 only.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{Score (m)} & \multicolumn{2}{c}{Frame 100 (m)} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+Model & value & $\Delta$ vs control, 95\% CI & value & $\Delta$ vs control, 95\% CI \\
+\midrule
+Control & 1.243 & & 0.190 & \\
+Looped v1, $T=4$ & 1.237 & $-0.006$ \; $[-0.074, +0.063]$ & 0.165 & $-0.024$ \; $[-0.036, -0.014]$ \\
+Looped v2, $T=4$ & 1.237 & $-0.006$ \; $[-0.074, +0.062]$ & 0.167 & $-0.023$ \; $[-0.034, -0.010]$ \\
+Looped v2, $T=1$ & 1.263 & $+0.020$ \; $[-0.047, +0.087]$ & 0.170 & $-0.019$ \; $[-0.031, -0.006]$ \\
+Single pass & 1.295 & $+0.052$ \; $[-0.012, +0.114]$ & 0.254 & $+0.065$ \; $[+0.054, +0.074]$ \\
+Re-lookup, $T=4$ & 1.903 & $+0.660$ \; $[+0.549, +0.776]$ & 0.282 & $+0.093$ \; $[+0.072, +0.116]$ \\
+Re-lookup, no noise & 1.787 & $+0.544$ \; $[+0.437, +0.654]$ & 0.266 & $+0.077$ \; $[+0.056, +0.100]$ \\
+Substeps (13 epochs) & 1.923 & $+0.680$ \; $[+0.561, +0.799]$ & 0.379 & $+0.189$ \; $[+0.155, +0.226]$ \\
+\midrule
+Full-size v2, $T=4$ & 1.216 & $-0.027$ \; $[-0.102, +0.051]$ & 0.152 & $-0.037$ \; $[-0.051, -0.024]$ \\
+Released & 1.066 & $-0.177$ \; $[-0.256, -0.098]$ & 0.130 & $-0.060$ \; $[-0.074, -0.045]$ \\
+\bottomrule
+\end{tabular}
+\caption{Validation error of each model's best checkpoint against the small control, with 95\% paired bootstrap
+intervals over the 120 scenes. Score is the mean position RMSE at frames 200, 300 and 400.}
+\label{tab:paired}
+\end{table}
+
+A sensitivity check suggests that the long-horizon error is mostly the model's own rather than chaos in the scenes:
+shifting the initial state by 1~mm moves the frame-400 positions by 11 to 16\% of the small models' error, though for
+the released model it is 36\%, a sizeable share (Table~\ref{tab:chaos}). Small one-step errors, about 1.3~cm by frame 25, compound into most of what the score
+measures.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Model & Frame-400 shift from a 1~mm perturbation & Frame-400 error \\
+\midrule
+v2 & 0.20~m & 1.89~m \\
+Control & 0.31~m & 1.88~m \\
+Released & 0.57~m & 1.60~m \\
+\bottomrule
+\end{tabular}
+\caption{Sensitivity of rollouts to the initial state: the same model rolled out from the true and a shifted initial
+state.}
+\label{tab:chaos}
+\end{table}
+
+Figure~\ref{fig:horizon} shows how the error grows with the rollout. The small models separate before contact and
+mostly converge after it. Re-lookup and the substep model are the exceptions: both are worse from the start and stay
+worse. Figure~\ref{fig:paired}
+shows the paired validation differences as intervals, and Figure~\ref{fig:curves} the test error over training for
+every small run.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/horizon.pdf}
+\caption{Test-set error against rollout frame at step size 1, for each run's best epoch by score, and the released
+model. The shaded band is roughly the free-flight phase; contact first appears around frame 90. Position is on a log
+scale.}
+\label{fig:horizon}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/paired.pdf}
+\caption{Validation differences from looped v2 at $T=4$, with 95\% paired bootstrap intervals over 120 scenes. Left of
+the line is better than v2.}
+\label{fig:paired}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/curves.pdf}
+\caption{Test-set rollout error by epoch at evaluation step 1 for the small runs, with the released model for
+reference.}
+\label{fig:curves}
+\end{figure}
+
+\subsection{Training loss and rollout error}
+
+Figure~\ref{fig:losses} puts the training loss of every small run next to its rollout score. The loss is the one-step
+error against ground truth, averaged over the supervised passes, so it is not exactly the same quantity for every
+variant: re-lookup with noise is scored on noisy inputs, and the substep model on its intermediate targets as well as the
+full step.
+
+The loss is a poor guide to which model rolls out best. The control, v2 and the single-pass model have nearly identical
+loss curves but very different frame-100 error. Re-lookup without noise ends with a lower training loss than the
+control and a much worse score, and the substep model has the lowest loss of any small run at every epoch while rolling
+out about as badly as re-lookup. Within one run the score does fall as the loss falls, since both improve over
+training, but at the same loss level the scores of different models span 1.3 to 2.8~m. One-step accuracy does not
+measure how errors compound.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/losses.pdf}
+\caption{Left: training loss, median over 1{,}000-iteration bins and smoothed, plotted by epoch (runs differ in
+batch size). Right: each epoch's training loss at its end against that epoch's test score at step size 1.}
+\label{fig:losses}
+\end{figure}
+
+\FloatBarrier
+\section{Conclusion}
+
+Looping the decoder gives the same long-horizon accuracy with 35\% fewer parameters, and a significant 12\% gain in
+rollout error at frame 100. The same architecture trained without looping is 53\% worse at frame 100, so the gain is
+due to the loop, but it is mostly a training effect: v2 run for a single pass keeps nearly all of it, and extra passes
+at inference add only a small long-horizon improvement. Loop count also does not behave like solver iterations. Past
+about four passes the state stops changing, one-step error is the same for every $T$ on easy and hard steps alike, and
+the one variant where passes do help a step makes rollouts worse. Giving the passes distinct jobs does not work
+either, since supervising each pass on a fraction of a large step left the best step-10 score about 50\% worse than
+v2's. What does drive the long-horizon error is collision response: objects sink into each other, stick and exchange
+weak impulses, and removing the overlap geometrically does not help, so the problem is in the predicted velocities
+after contact rather than in the positions.
+
+{\small
+\begin{thebibliography}{9}
+\bibitem{rigidformer} Z.~Dou et al. RigidFormer: Learning Rigid Dynamics using Transformers. arXiv:2605.09196, 2026.
+\bibitem{kubric} K.~Greff et al. Kubric: A Scalable Dataset Generator. CVPR, 2022.
+\bibitem{yang2024looped} L.~Yang, K.~Lee, R.~Nowak, D.~Papailiopoulos. Looped Transformers are Better at Learning
+Learning Algorithms. ICLR, 2024.
+\bibitem{claude} Anthropic. Claude Opus 5.5. \url{https://www.anthropic.com/claude}, 2026.
+\end{thebibliography}
+}
+
+\end{document}
